@@ -1,0 +1,39 @@
+name: NR laboratory smoke test
+on:
+  push:
+    paths:
+      - '.github/workflows/nr-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ git python3 libsqlite3-dev sqlite3 libeigen3-dev
+      - name: Fetch compatible sources
+        run: |
+          git clone --depth 1 --branch ns-3.46 https://gitlab.com/nsnam/ns-3-dev.git ns3
+          git clone --depth 1 --branch 5g-lena-v4.1.1 https://gitlab.com/cttc-lena/nr.git ns3/contrib/nr
+          mkdir results
+          git -C ns3 rev-parse HEAD > results/ns3-sha.txt
+          git -C ns3/contrib/nr rev-parse HEAD > results/nr-sha.txt
+      - name: Configure and build
+        run: |
+          cd ns3
+          ./ns3 configure --enable-examples --enable-tests --build-profile=optimized
+          ./ns3 build -j 2
+      - name: Run upstream NR example
+        run: |
+          set -o pipefail
+          cd ns3
+          ./ns3 run cttc-nr-demo 2>&1 | tee ../results/nr-demo.log
+      - name: Archive evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr-smoke-evidence
+          path: results/
+          retention-days: 7
