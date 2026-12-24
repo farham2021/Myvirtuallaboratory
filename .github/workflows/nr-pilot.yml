@@ -1,0 +1,66 @@
+name: NR multi-cell calibration
+on:
+  push:
+    paths: ['.github/workflows/nr-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nr-calibration
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ git python3 libsqlite3-dev sqlite3 libeigen3-dev
+      - name: Fetch pinned versions
+        run: |
+          mkdir results
+          git clone --depth 1 --branch ns-3.46 https://gitlab.com/nsnam/ns-3-dev.git ns3
+          git clone --depth 1 --branch 5g-lena-v4.1.1 https://gitlab.com/cttc-lena/nr.git ns3/contrib/nr
+          git -C ns3 rev-parse HEAD > results/ns3-sha.txt
+          git -C ns3/contrib/nr rev-parse HEAD > results/nr-sha.txt
+      - name: Build only required target
+        run: |
+          cd ns3
+          ./ns3 configure --enable-examples --disable-tests --build-profile=optimized
+          ./ns3 build cttc-nr-demo -j 2
+      - name: Calibrate multiple cells
+        run: |
+          cd ns3
+          ./ns3 run "cttc-nr-demo --PrintHelp" > ../results/help.txt 2>&1
+          grep -q -- '--gNbNum' ../results/help.txt
+          grep -q -- '--ueNumPergNb' ../results/help.txt
+          for cells in 4 5; do
+            for seed in 101 102 103; do
+              NS_GLOBAL_VALUE="RngRun=$seed" timeout 90 ./ns3 run "cttc-nr-demo --gNbNum=$cells --ueNumPergNb=2" > "../results/cells-${cells}-run-${seed}.log" 2>&1
+            done
+          done
+      - name: Validate and summarize
+        run: |
+          python3 - <<'PY'
+          import pathlib,re,csv
+          files=sorted(pathlib.Path('results').glob('cells-*.log'))
+          assert len(files)==6
+          with open('results/summary.csv','w') as f:
+              w=csv.writer(f); w.writerow(['cells','rng_run','tx_packets','rx_packets','pdr','sum_flow_mbps'])
+              for p in files:
+                  s=p.read_text()
+                  tx=list(map(int,re.findall(r'Tx Packets:\s*(\d+)',s)))
+                  rx=list(map(int,re.findall(r'Rx Packets:\s*(\d+)',s)))
+                  rate=list(map(float,re.findall(r'Throughput:\s*([\d.]+) Mbps',s)))
+                  assert tx and len(tx)==len(rx)==len(rate) and all(0<=b<=a for a,b in zip(tx,rx)) and sum(tx)>0,p
+                  _,c,_,r=p.stem.split('-')
+                  w.writerow([c,r,sum(tx),sum(rx),sum(rx)/sum(tx),sum(rate)])
+          PY
+          cat results/summary.csv
+          sha256sum results/*.log results/summary.csv > results/checksums.txt
+      - name: Archive evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr-calibration-evidence
+          path: results/
+          retention-days: 7
