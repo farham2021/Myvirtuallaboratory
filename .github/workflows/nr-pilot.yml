@@ -22,6 +22,69 @@ jobs:
           git clone --depth 1 --branch 5g-lena-v4.1.1 https://gitlab.com/cttc-lena/nr.git ns3/contrib/nr
           git -C ns3 rev-parse HEAD > results/ns3-sha.txt
           git -C ns3/contrib/nr rev-parse HEAD > results/nr-sha.txt
+      - name: Apply and verify uniform radio configuration fix
+        run: |
+          cat > /tmp/uniform-radio.patch <<'PATCH'
+          --- a/examples/cttc-nr-demo.cc
+          +++ b/examples/cttc-nr-demo.cc
+          @@ -45,6 +45,9 @@
+            * Include part. Often, you will have to include the headers for an entire module;
+            * do that by including the name of the module you need with the suffix "-module.h".
+            */
+          +
+          +#include <cmath>
+          +#include <iostream>
+           
+           #include "ns3/antenna-module.h"
+           #include "ns3/applications-module.h"
+          @@ -417,21 +420,28 @@
+                * per-node.
+                */
+           
+          -    // Get the first netdevice (gnbNetDev.Get (0)) and the first bandwidth part (0)
+          -    // and set the attribute.
+          -    NrHelper::GetGnbPhy(gnbNetDev.Get(0), 0)
+          -        ->SetAttribute("Numerology", UintegerValue(numerologyBwp1));
+          -    NrHelper::GetGnbPhy(gnbNetDev.Get(0), 0)
+          -        ->SetAttribute("TxPower", DoubleValue(10 * log10((bandwidthBand1 / totalBandwidth) * x)));
+          -
+          -    if (doubleOperationalBand)
+          -    {
+          -        // Get the first netdevice (gnbNetDev.Get (0)) and the second bandwidth part (1)
+          -        // and set the attribute.
+          -        NrHelper::GetGnbPhy(gnbNetDev.Get(0), 1)
+          -            ->SetAttribute("Numerology", UintegerValue(numerologyBwp2));
+          -        NrHelper::GetGnbPhy(gnbNetDev.Get(0), 1)
+          -            ->SetTxPower(10 * log10((bandwidthBand2 / totalBandwidth) * x));
+          +    // Apply the same configured parameters to every installed gNB/BWP.
+          +    // The upstream tutorial changes only gNB 0.
+          +    for (uint32_t g = 0; g < gnbNetDev.GetN(); ++g)
+          +    {
+          +        for (uint32_t b = 0; b < (doubleOperationalBand ? 2u : 1u); ++b)
+          +        {
+          +            auto phy = NrHelper::GetGnbPhy(gnbNetDev.Get(g), b);
+          +            const uint16_t mu = b == 0 ? numerologyBwp1 : numerologyBwp2;
+          +            const double bw = b == 0 ? bandwidthBand1 : bandwidthBand2;
+          +            const double dbm = 10 * log10((bw / totalBandwidth) * x);
+          +            phy->SetAttribute("Numerology", UintegerValue(mu));
+          +            phy->SetAttribute("TxPower", DoubleValue(dbm));
+          +            UintegerValue actualMu;
+          +            DoubleValue actualDbm;
+          +            phy->GetAttribute("Numerology", actualMu);
+          +            phy->GetAttribute("TxPower", actualDbm);
+          +            NS_ABORT_MSG_IF(actualMu.Get() != mu ||
+          +                            std::abs(actualDbm.Get() - dbm) > 1e-7,
+          +                            "gNB radio attribute mismatch");
+          +            std::cout << "RADIO_CONFIG," << g << "," << b << ","
+          +                      << actualMu.Get() << "," << actualDbm.Get() << std::endl;
+          +        }
+               }
+           
+               // From here, it is standard NS3. In the future, we will create helpers
+          PATCH
+          git -C ns3/contrib/nr apply --check /tmp/uniform-radio.patch
+          git -C ns3/contrib/nr apply /tmp/uniform-radio.patch
+          sha256sum /tmp/uniform-radio.patch > results/radio-patch-sha256.txt
       - name: Build only required target
         run: |
           cd ns3
@@ -41,7 +104,7 @@ jobs:
       - name: Validate and summarize
         run: |
           python3 - <<'PY'
-          import pathlib,re,csv
+          import pathlib,re,csv,math
           files=sorted(pathlib.Path('results').glob('cells-*.log'))
           assert len(files)==6
           with open('results/summary.csv','w') as f:
@@ -53,6 +116,15 @@ jobs:
                   rate=list(map(float,re.findall(r'Throughput:\s*([\d.]+) Mbps',s)))
                   assert tx and len(tx)==len(rx)==len(rate) and all(0<=b<=a for a,b in zip(tx,rx)) and sum(tx)>0,p
                   _,c,_,r=p.stem.split('-')
+                  radio=re.findall(r'^RADIO_CONFIG,(\d+),(\d+),(\d+),([-\d.eE+]+)\s*$',s,re.M)
+                  assert radio,p
+                  by_gnb={}
+                  for g,b,mu,dbm in radio:
+                      g,b,mu,dbm=int(g),int(b),int(mu),float(dbm)
+                      assert math.isfinite(dbm) and b not in by_gnb.setdefault(g,{}),p
+                      by_gnb[g][b]=(mu,dbm)
+                  assert set(by_gnb)==set(range(int(c))), (p,by_gnb)
+                  assert 0 in by_gnb[0] and all(v==by_gnb[0] for v in by_gnb.values()),(p,by_gnb)
                   w.writerow([c,r,sum(tx),sum(rx),sum(rx)/sum(tx),sum(rate)])
           PY
           cat results/summary.csv
